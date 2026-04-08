@@ -30,6 +30,7 @@ import com.scalableminds.webknossos.datastore.models.{LengthUnit, VoxelSize}
 import com.scalableminds.webknossos.datastore.dataformats.zarr.Zarr3OutputHelper
 import com.scalableminds.webknossos.datastore.datareaders.{AxisOrder, FullAxisOrder, NDBoundingBox}
 import com.scalableminds.webknossos.datastore.models.AdditionalCoordinate
+import com.scalableminds.webknossos.datastore.models.datasource.StaticSegmentationLayer
 
 object MovieResolutionSetting extends ExtendedEnumeration {
   val SD, HD = Value
@@ -92,7 +93,6 @@ class JobController @Inject()(jobDAO: JobDAO,
   def list(command: Option[String], skipForDeletedDatasets: Option[Boolean]): Action[AnyContent] =
     sil.SecuredAction.async { implicit request =>
       for {
-        _ <- Fox.fromBool(wkconf.Features.jobsEnabled) ?~> "job.disabled"
         commandValidatedOpt <- Fox.runOptional(command)(JobCommand.fromString(_).toFox)
         jobsCompact <- jobDAO.findAllCompact(commandValidatedOpt, skipForDeletedDatasets.getOrElse(false))
       } yield Ok(Json.toJson(jobsCompact.map(_.enrich)))
@@ -100,7 +100,6 @@ class JobController @Inject()(jobDAO: JobDAO,
 
   def get(id: ObjectId): Action[AnyContent] = sil.SecuredAction.async { implicit request =>
     for {
-      _ <- Fox.fromBool(wkconf.Features.jobsEnabled) ?~> "job.disabled"
       job <- jobDAO.findOne(id) ?~> "job.notFound"
       js <- jobService.publicWrites(job)
     } yield Ok(js)
@@ -492,6 +491,35 @@ class JobController @Inject()(jobDAO: JobDAO,
             "layer_name" -> layerName
           )
           job <- jobService.submitJob(command, commandArgs, request.identity, dataset._dataStore) ?~> "job.couldNotRunFindLargestSegmentId"
+          js <- jobService.publicWrites(job)
+        } yield Ok(js)
+      }
+    }
+
+  def runDeleteSegmentFromDatasetJob(datasetId: ObjectId, layerName: String, segmentId: Long): Action[AnyContent] =
+    sil.SecuredAction.async { implicit request =>
+      log(Some(slackNotificationService.noticeFailedJobRequest)) {
+        for {
+          dataset <- datasetDAO.findOne(datasetId) ?~> Messages("dataset.notFound", datasetId) ~> NOT_FOUND
+          organization <- organizationDAO.findOne(dataset._organization)(GlobalAccessContext) ?~> Messages(
+            "organization.notFound",
+            dataset._organization)
+          _ <- Fox.fromBool(request.identity._organization == organization._id) ?~> "job.deleteSegmentFromDataset.notAllowed.organization" ~> FORBIDDEN
+          _ <- datasetService.assertValidLayerNameLax(layerName)
+          _ <- Fox.fromBool(segmentId > 0) ?~> "job.deleteSegmentFromDataset.invalidSegmentId"
+          usableDataSource <- datasetService.usableDataSourceFor(dataset)
+          targetLayer <- usableDataSource.getDataLayer(layerName).toFox ?~> "job.deleteSegmentFromDataset.layerNotFound" ~> NOT_FOUND
+          _ <- Fox.fromBool(targetLayer.isInstanceOf[StaticSegmentationLayer]) ?~> "job.deleteSegmentFromDataset.layerNotSegmentation" ~> BAD_REQUEST
+          command = JobCommand.delete_segment_from_dataset
+          commandArgs = Json.obj(
+            "dataset_id" -> dataset._id,
+            "organization_id" -> organization._id,
+            "dataset_name" -> dataset.name,
+            "dataset_directory_name" -> dataset.directoryName,
+            "layer_name" -> layerName,
+            "segment_id" -> segmentId
+          )
+          job <- jobService.submitJob(command, commandArgs, request.identity, dataset._dataStore) ?~> "job.couldNotRunDeleteSegmentFromDataset"
           js <- jobService.publicWrites(job)
         } yield Ok(js)
       }

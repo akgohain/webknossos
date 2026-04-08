@@ -126,6 +126,14 @@ class WKRemoteDataStoreClient(dataStore: DataStore, rpc: RPC) extends LazyLoggin
         .delete()
     } yield ()
 
+  def triggerInboxCheckBlocking(organizationId: Option[String]): Fox[Unit] =
+    for {
+      _ <- rpc(s"${dataStore.url}/data/triggers/checkInboxBlocking")
+        .addQueryParam("token", RpcTokenHolder.webknossosToken)
+        .addQueryParam("organizationId", organizationId)
+        .postEmpty()
+    } yield ()
+
   lazy val getBaseDirAbsolute: Fox[String] =
     rpc(s"${dataStore.url}/data/datasets/baseDirAbsolute")
       .addQueryParam("token", RpcTokenHolder.webknossosToken)

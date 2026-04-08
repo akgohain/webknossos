@@ -19,9 +19,15 @@ import { V4 } from "libs/mjs";
 import { useWkSelector } from "libs/react_hooks";
 import Toast from "libs/toast";
 import { take3 } from "libs/utils";
+import { getJob, startDeleteSegmentFromDatasetJob } from "admin/rest_api";
 import React from "react";
 import { useDispatch } from "react-redux";
-import type { AdditionalCoordinate, APIMeshFileInfo, APISegmentationLayer } from "types/api_types";
+import {
+  APIJobCommand,
+  type AdditionalCoordinate,
+  type APIMeshFileInfo,
+  type APISegmentationLayer,
+} from "types/api_types";
 import type { Vector3, Vector4 } from "viewer/constants";
 import Constants from "viewer/constants";
 import { getSegmentIdForPosition } from "viewer/controller/combinations/volume_handlers";
@@ -33,6 +39,7 @@ import {
   getSegmentColorAsRGBA,
   getSegmentName,
 } from "viewer/model/accessors/volumetracing_accessor";
+import { getSegmentationLayers } from "viewer/model/accessors/dataset_accessor";
 import {
   refreshMeshAction,
   removeMeshAction,
@@ -420,6 +427,10 @@ function _SegmentListItem({
 }: Props) {
   const { modal } = App.useApp();
   const isEditingDisabled = !allowUpdate;
+  const dataset = useWkSelector((state) => state.dataset);
+  const [activeDeleteDatasetJobId, setActiveDeleteDatasetJobId] = React.useState<string | null>(
+    null,
+  );
 
   const segmentColorRGBA = useWkSelector(
     (state) => getSegmentColorAsRGBA(state, segment.id),
@@ -433,6 +444,62 @@ function _SegmentListItem({
     const centeredSegmentId = getSegmentIdForPosition(getPosition(state.flycam));
     return centeredSegmentId === segment.id;
   });
+  const targetSegmentationLayer =
+    visibleSegmentationLayer != null ? visibleSegmentationLayer : getSegmentationLayers(dataset)[0];
+
+  React.useEffect(() => {
+    if (activeDeleteDatasetJobId == null) {
+      return;
+    }
+
+    let cancelled = false;
+    let timeoutId: number | null = null;
+
+    const poll = async () => {
+      const job = await getJob(activeDeleteDatasetJobId);
+      if (cancelled) {
+        return;
+      }
+
+      if (job.state === "SUCCESS") {
+        setActiveDeleteDatasetJobId(null);
+        Toast.success(
+          <span>
+            Corrected dataset is ready.{" "}
+            {job.resultLink != null ? (
+              <a
+                href={job.resultLink}
+                onClick={(event) => {
+                  event.preventDefault();
+                  window.location.assign(job.resultLink || "/");
+                }}
+              >
+                Open corrected dataset.
+              </a>
+            ) : null}
+          </span>,
+        );
+        return;
+      }
+
+      if (job.state === "FAILURE") {
+        setActiveDeleteDatasetJobId(null);
+        Toast.info("Deleting the segment from the dataset failed. See Processing Jobs for details.");
+        return;
+      }
+
+      timeoutId = window.setTimeout(poll, 5000);
+    };
+
+    timeoutId = window.setTimeout(poll, 5000);
+
+    return () => {
+      cancelled = true;
+      if (timeoutId != null) {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [activeDeleteDatasetJobId]);
 
   const createSegmentContextMenu = (): MenuProps => {
     const segmentColorWithMeshOpacity: Vector4 = [
@@ -511,7 +578,8 @@ function _SegmentListItem({
           key: "resetSegmentColor",
           disabled: segment.color == null,
           onClick: () => {
-            if (visibleSegmentationLayer == null) {
+            if (targetSegmentationLayer == null) {
+              Toast.info("No segmentation layer is available for dataset-level deletion.");
               return;
             }
             updateSegment(
@@ -535,6 +603,41 @@ function _SegmentListItem({
             hideContextMenu();
           },
           label: "Remove Segment From List",
+        },
+        {
+          key: "deleteSegmentFromDataset",
+          onClick: () => {
+            if (visibleSegmentationLayer == null) {
+              return;
+            }
+
+            modal.confirm({
+              content: `Delete segment ${getSegmentName(
+                segment,
+                true,
+              )} from the dataset? This starts a background job that creates or updates a corrected child dataset. The original dataset stays unchanged.`,
+              okText: "Start delete job",
+              okType: "danger",
+              onOk: async () => {
+                const job = await startDeleteSegmentFromDatasetJob(
+                  dataset.id,
+                  targetSegmentationLayer.name,
+                  segment.id,
+                );
+                setActiveDeleteDatasetJobId(job.id);
+                Toast.info(
+                  <span>
+                    Delete-segment job started in the background. You can keep proofreading while it runs.
+                    <br />
+                    See <a href="/jobs">Processing Jobs</a> for details.
+                  </span>,
+                );
+              },
+            });
+
+            hideContextMenu();
+          },
+          label: "Delete Segment From Dataset",
         },
         {
           key: "deleteSegmentData",

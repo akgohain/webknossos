@@ -37,6 +37,7 @@ trait JobResultLinks {
             resultAnnotationLink
           }
         case JobCommand.infer_nuclei | JobCommand.infer_neurons | JobCommand.materialize_volume_annotation |
+            JobCommand.delete_segment_from_dataset |
             JobCommand.infer_with_model | JobCommand.infer_mitochondria | JobCommand.align_sections |
             JobCommand.infer_instances =>
           // There exist jobs with dataset name as return value, some with directoryName, and newest with datasetId

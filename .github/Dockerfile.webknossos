@@ -2,7 +2,8 @@ FROM eclipse-temurin:21-jammy
 ARG VERSION_NODE="22.x"
 
 RUN curl -sL "https://deb.nodesource.com/setup_${VERSION_NODE}" | bash - \
-  && apt-get -y install libbrotli1 postgresql-client libdraco4 git nodejs \
+  && apt-get -y install libbrotli1 postgresql-client libdraco4 git nodejs python3 python3-pip \
+  && pip3 install --no-cache-dir --pre "numpy<3" "zarr>=3.0.0a5,<4" \
   && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /webknossos
@@ -10,6 +11,7 @@ WORKDIR /webknossos
 
 # Copy compiled Scala output from a previous build step, e.g. output of the Docker-dev image
 COPY target/universal/stage .
+COPY tools/datasets/delete_segment_from_dataset.py /webknossos/tools/datasets/delete_segment_from_dataset.py
 
 RUN addgroup --system --gid 999 webknossos \
   && adduser --system --uid 999 --ingroup webknossos webknossos \
@@ -17,6 +19,7 @@ RUN addgroup --system --gid 999 webknossos \
   && chown -R webknossos . \
   && chmod +x bin/webknossos \
   && chmod +x tools/postgres/dbtool.js \
+  && chmod +x tools/datasets/delete_segment_from_dataset.py \
   && chmod go+w .
 
 RUN echo '#!/bin/bash\numask 002\nbin/webknossos "$@"\n' > /docker-entrypoint.sh \

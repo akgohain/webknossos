@@ -4,23 +4,31 @@ import com.scalableminds.util.accesscontext.{DBAccessContext, GlobalAccessContex
 import com.scalableminds.util.geometry.BoundingBox
 import com.scalableminds.util.mvc.Formatter
 import com.scalableminds.util.objectid.ObjectId
-import com.scalableminds.util.tools.{Fox, FoxImplicits}
+import com.scalableminds.util.time.Instant
+import com.scalableminds.util.tools.{Empty, Failure, Fox, FoxImplicits}
+import com.scalableminds.webknossos.datastore.rpc.RPC
 import com.typesafe.scalalogging.LazyLogging
 import mail.{DefaultMails, MailchimpClient, MailchimpTag, Send}
 import models.analytics.{AnalyticsService, FailedJobEvent, RunJobEvent}
-import models.dataset.DatasetDAO
+import models.dataset.{DataStoreDAO, Dataset, DatasetDAO, WKRemoteDataStoreClient}
 import models.job.JobCommand.JobCommand
 import models.organization.{CreditTransactionService, OrganizationDAO}
+import models.team.TeamDAO
 import models.user.{MultiUserDAO, User, UserDAO, UserService}
 import com.scalableminds.util.tools.Full
 import org.apache.pekko.actor.ActorSystem
-import play.api.libs.json.{JsObject, JsValue, Json}
+import org.apache.pekko.pattern.after
+import play.api.libs.json.{JsArray, JsObject, JsValue, Json}
 import security.WkSilhouetteEnvironment
 import telemetry.SlackNotificationService
 import utils.WkConf
 
 import javax.inject.Inject
-import scala.concurrent.ExecutionContext
+import scala.concurrent.duration._
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.sys.process.Process
+import java.util.concurrent.Executors
+import com.scalableminds.util.tools.TextUtils
 
 class JobService @Inject()(wkConf: WkConf,
                            actorSystem: ActorSystem,
@@ -31,17 +39,27 @@ class JobService @Inject()(wkConf: WkConf,
                            workerDAO: WorkerDAO,
                            organizationDAO: OrganizationDAO,
                            datasetDAO: DatasetDAO,
+                           dataStoreDAO: DataStoreDAO,
+                           teamDAO: TeamDAO,
                            defaultMails: DefaultMails,
                            analyticsService: AnalyticsService,
                            userService: UserService,
                            creditTransactionService: CreditTransactionService,
                            wkSilhouetteEnvironment: WkSilhouetteEnvironment,
-                           slackNotificationService: SlackNotificationService)(implicit ec: ExecutionContext)
+                           slackNotificationService: SlackNotificationService,
+                           rpc: RPC)(implicit ec: ExecutionContext)
     extends FoxImplicits
     with LazyLogging
     with Formatter {
 
   private val ONE_GIGAVOXEL = math.pow(10, 9)
+  private val IMPORT_POLL_INTERVAL = 2.seconds
+  private val IMPORT_POLL_TIMEOUT = 3.minutes
+  private val localCommands: Set[JobCommand] = Set(JobCommand.delete_segment_from_dataset)
+  private val localDeleteSegmentExecutor = Executors.newSingleThreadExecutor()
+  private val localDeleteSegmentEc: ExecutionContext =
+    ExecutionContext.fromExecutor(localDeleteSegmentExecutor)
+  private val deleteLineageTag = "wk_delete_lineage"
 
   private lazy val Mailer =
     actorSystem.actorSelection("/user/mailActor")
@@ -211,11 +229,12 @@ class JobService @Inject()(wkConf: WkConf,
 
   def submitJob(command: JobCommand, commandArgs: JsObject, owner: User, dataStoreName: String): Fox[Job] =
     for {
-      _ <- Fox.fromBool(wkConf.Features.jobsEnabled) ?~> "job.disabled"
+      _ <- Fox.fromBool(wkConf.Features.jobsEnabled || localCommands.contains(command)) ?~> "job.disabled"
       _ <- Fox.assertTrue(jobIsSupportedByAvailableWorkers(command, dataStoreName)) ?~> "job.noWorkerForDatastoreAndJob"
       job = Job(ObjectId.generate, owner._id, dataStoreName, command, commandArgs)
       _ <- jobDAO.insertOne(job)
       _ = analyticsService.track(RunJobEvent(owner, command))
+      _ = startLocalJobIfNeeded(job, owner)
     } yield job
 
   def submitPaidJob(command: JobCommand,
@@ -246,12 +265,198 @@ class JobService @Inject()(wkConf: WkConf,
     for {
       workers <- workerDAO.findAllByDataStore(dataStoreName)
       jobs = if (workers.isEmpty) Set[JobCommand]() else workers.map(_.supportedJobCommands).reduce(_.union(_))
-    } yield jobs
+    } yield jobs union localCommands
 
   private def jobIsSupportedByAvailableWorkers(command: JobCommand, dataStoreName: String): Fox[Boolean] =
     for {
       jobs <- jobsSupportedByAvailableWorkers(dataStoreName)
     } yield jobs.contains(command)
+
+  private def startLocalJobIfNeeded(job: Job, owner: User): Unit =
+    if (localCommands.contains(job.command)) {
+      Future {
+        Await.result(runLocalJob(job, owner).futureBox, Duration.Inf) match {
+          case Full(_) => ()
+          case f: Failure =>
+            logger.error(s"Local job ${job._id} failed: $f")
+            Await.result(
+              updateJobStatusTracked(
+                job._id,
+                JobStatus(Some(job._id.toString), JobState.FAILURE, None, Some(Instant.now), Some(Instant.now))
+              ).futureBox,
+              Duration.Inf,
+            )
+            ()
+          case Empty =>
+            logger.error(s"Local job ${job._id} failed with empty result.")
+            Await.result(
+              updateJobStatusTracked(
+                job._id,
+                JobStatus(Some(job._id.toString), JobState.FAILURE, None, Some(Instant.now), Some(Instant.now))
+              ).futureBox,
+              Duration.Inf,
+            )
+            ()
+        }
+      }(localDeleteSegmentEc)
+      ()
+    } else ()
+
+  private def runLocalJob(job: Job, owner: User): Fox[Unit] =
+    job.command match {
+      case JobCommand.delete_segment_from_dataset =>
+        runDeleteSegmentFromDatasetJob(job, owner)
+      case other =>
+        Fox.failure(s"No local handler registered for command $other")
+    }
+
+  private def updateJobStatusTracked(jobId: ObjectId, status: JobStatus): Fox[Job] =
+    for {
+      before <- jobDAO.findOne(jobId)(GlobalAccessContext)
+      _ <- jobDAO.updateStatus(jobId, status)
+      after <- jobDAO.findOne(jobId)(GlobalAccessContext)
+      _ = trackStatusChange(before, after)
+    } yield after
+
+  private def runDeleteSegmentFromDatasetJob(job: Job, owner: User): Fox[Unit] = {
+    val startedAt = Instant.now
+    for {
+      _ <- updateJobStatusTracked(
+        job._id,
+        JobStatus(Some(job._id.toString), JobState.STARTED, None, Some(startedAt), None))
+      datasetId <- ObjectId.fromString(job.args.value("dataset_id").as[String]) ?~> "job.dataset.notFound"
+      rootDataset <- datasetDAO.findOne(datasetId)(GlobalAccessContext) ?~> "dataset.notFound"
+      layerName = job.args.value("layer_name").as[String]
+      segmentId = job.args.value("segment_id").as[Long]
+      _ <- Fox.fromBool(segmentId > 0) ?~> "job.deleteSegmentFromDataset.invalidSegmentId"
+      currentBaseDataset <- resolveCurrentDeleteLineageBase(rootDataset)
+      correctedDatasetName = buildCorrectedDatasetName(rootDataset.name, segmentId)
+      correctedDirectoryName = generateDirectoryName(correctedDatasetName, job._id)
+      copiedDatasetPath <- createCorrectedDatasetCopy(currentBaseDataset, correctedDirectoryName)
+      _ <- runDeleteSegmentPython(copiedDatasetPath, layerName, segmentId)
+      importedDataset <- importCorrectedDataset(rootDataset, correctedDirectoryName)
+      _ <- inheritCorrectedDatasetProperties(importedDataset, rootDataset, currentBaseDataset, correctedDatasetName, segmentId, owner, job)
+      _ <- updateJobStatusTracked(
+        job._id,
+        JobStatus(Some(job._id.toString),
+                  JobState.SUCCESS,
+                  Some(importedDataset._id.toString),
+                  Some(startedAt),
+                  Some(Instant.now)))
+    } yield ()
+  }
+
+  def resolveCurrentDeleteLineageBase(rootDataset: Dataset): Fox[Dataset] =
+    for {
+      datasets <- datasetDAO.findAllWithSearch(isActiveOpt = None,
+                                               isUnreported = None,
+                                               organizationIdOpt = Some(rootDataset._organization),
+                                               folderIdOpt = None,
+                                               uploaderIdOpt = None,
+                                               searchQuery = None,
+                                               includeSubfolders = true,
+                                               limitOpt = None)(GlobalAccessContext)
+      latest = datasets
+        .filter(ds => ds.tags.contains(deleteLineageTag) && ds.tags.contains(deleteRootTag(rootDataset._id)))
+        .sortBy(_.created.epochMillis)
+        .lastOption
+    } yield latest.getOrElse(rootDataset)
+
+  def buildCorrectedDatasetName(rootDatasetName: String, segmentId: Long): String = {
+    val ts = java.time.ZonedDateTime
+      .now(java.time.ZoneOffset.UTC)
+      .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+    s"${rootDatasetName}__delseg_${segmentId}__$ts"
+  }
+
+  def createCorrectedDatasetCopy(baseDataset: Dataset, correctedDirectoryName: String): Fox[String] = {
+    val baseDirectory = wkConf.Datastore.baseDirectory.getOrElse("/webknossos/binaryData")
+    val sourcePath = s"$baseDirectory/${baseDataset._organization}/${baseDataset.directoryName}"
+    val targetPath = s"$baseDirectory/${baseDataset._organization}/$correctedDirectoryName"
+    val command =
+      s"""set -euo pipefail; rm -rf "$targetPath"; mkdir -p "$targetPath"; cp -a "$sourcePath/." "$targetPath/""""
+    runShellCommand(command).map(_ => targetPath)
+  }
+
+  def runDeleteSegmentPython(datasetPath: String, layerName: String, segmentId: Long): Fox[Unit] = {
+    val command =
+      s"python3 /webknossos/tools/datasets/delete_segment_from_dataset.py --dataset-path '$datasetPath' --layer-name '$layerName' --segment-id '$segmentId'"
+    runShellCommand(command)
+  }
+
+  def importCorrectedDataset(rootDataset: Dataset, correctedDirectoryName: String): Fox[Dataset] =
+    for {
+      dataStore <- dataStoreDAO.findOneByName(rootDataset._dataStore.trim)(GlobalAccessContext) ?~> "datastore.notFound"
+      dataStoreClient = new WKRemoteDataStoreClient(dataStore, rpc)
+      _ <- dataStoreClient.triggerInboxCheckBlocking(Some(rootDataset._organization))
+      imported <- waitForImportedDataset(correctedDirectoryName, rootDataset._organization)
+      _ <- dataStoreClient.invalidateDatasetInDSCache(imported._id)
+    } yield imported
+
+  private def waitForImportedDataset(directoryName: String, organizationId: String): Fox[Dataset] = {
+    def recurse(until: Instant): Fox[Dataset] =
+      datasetDAO.findOneByDirectoryNameAndOrganization(directoryName, organizationId)(GlobalAccessContext).shiftBox.flatMap {
+        case Full(dataset) => Fox.successful(dataset)
+        case _ if !until.isPast =>
+          Fox
+            .fromFuture(after(IMPORT_POLL_INTERVAL, using = actorSystem.scheduler)(Future.successful(())))
+            .flatMap(_ => recurse(until))
+        case _ => Fox.failure(s"Corrected dataset $directoryName was not imported within $IMPORT_POLL_TIMEOUT")
+      }
+    recurse(Instant.in(IMPORT_POLL_TIMEOUT))
+  }
+
+  def inheritCorrectedDatasetProperties(importedDataset: Dataset,
+                                        rootDataset: Dataset,
+                                        currentBaseDataset: Dataset,
+                                        correctedDatasetName: String,
+                                        segmentId: Long,
+                                        owner: User,
+                                        job: Job): Fox[Unit] = {
+    implicit val ctx: DBAccessContext = GlobalAccessContext
+    val inheritedTags =
+      (rootDataset.tags.filterNot(_.startsWith("wk_delete_root:")) ++ currentBaseDataset.tags.filterNot(
+        _.startsWith("wk_delete_root:")) ++ List(deleteLineageTag, deleteRootTag(rootDataset._id))).distinct
+    val inheritedMetadata = rootDataset.metadata.value ++ currentBaseDataset.metadata.value ++ Seq(
+      stringMetadata("wk_delete_root_dataset_id", rootDataset._id.toString),
+      stringMetadata("wk_delete_parent_dataset_id", currentBaseDataset._id.toString),
+      stringMetadata("wk_delete_segment_id", segmentId.toString),
+      stringMetadata("wk_delete_job_id", job._id.toString),
+      stringMetadata("wk_delete_requested_by", owner._id.toString),
+      stringMetadata("wk_delete_requested_at", Instant.now.toString),
+    )
+    for {
+      _ <- datasetDAO.updateFields(importedDataset._id,
+                                   rootDataset.description,
+                                   Some(correctedDatasetName),
+                                   rootDataset.sortingKey,
+                                   rootDataset.isPublic,
+                                   inheritedTags,
+                                   JsArray(inheritedMetadata),
+                                   rootDataset._folder)
+      _ <- datasetDAO.updateUploader(importedDataset._id, rootDataset._uploader)
+      teamIds <- teamDAO.findAllowedTeamIdsForDataset(rootDataset._id)
+      _ <- teamDAO.updateAllowedTeamsForDataset(importedDataset._id, teamIds)
+    } yield ()
+  }
+
+  private def runShellCommand(command: String): Fox[Unit] =
+    Fox.fromFuture(Future {
+      val exitCode = Process(Seq("bash", "-lc", command)).!
+      if (exitCode != 0) throw new IllegalStateException(s"Shell command failed with exit code $exitCode: $command")
+      ()
+    })
+
+  private def deleteRootTag(rootDatasetId: ObjectId): String = s"wk_delete_root:${rootDatasetId.toString}"
+
+  private def generateDirectoryName(datasetName: String, datasetId: ObjectId): String =
+    TextUtils.normalizeStrong(datasetName) match {
+      case Some(prefix) => s"$prefix-$datasetId"
+      case None         => datasetId.toString
+    }
+
+  private def stringMetadata(key: String, value: String): JsValue =
+    Json.obj("type" -> "string", "key" -> key, "value" -> value)
 
   def assertBoundingBoxLimits(boundingBox: String, mag: Option[String]): Fox[Unit] =
     for {

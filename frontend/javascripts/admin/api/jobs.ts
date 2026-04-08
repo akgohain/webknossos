@@ -119,6 +119,19 @@ export async function startFindLargestSegmentIdJob(
   );
 }
 
+export async function startDeleteSegmentFromDatasetJob(
+  datasetId: string,
+  layerName: string,
+  segmentId: number,
+): Promise<APIJob> {
+  return Request.receiveJSON(
+    `/api/jobs/run/deleteSegmentFromDataset/${datasetId}?layerName=${encodeURIComponent(layerName)}&segmentId=${segmentId}`,
+    {
+      method: "POST",
+    },
+  );
+}
+
 export async function startExportTiffJob(
   datasetId: string,
   bbox: Vector6,

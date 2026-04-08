@@ -5,7 +5,13 @@ import {
   TagOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
-import { getSegmentBoundingBoxes, getSegmentSurfaceArea, getSegmentVolumes } from "admin/rest_api";
+import {
+  getJob,
+  getSegmentBoundingBoxes,
+  getSegmentSurfaceArea,
+  getSegmentVolumes,
+  startDeleteSegmentFromDatasetJob,
+} from "admin/rest_api";
 import {
   ConfigProvider,
   Dropdown,
@@ -45,6 +51,7 @@ import type {
   APIDataLayer,
   APIDataset,
   APIMeshFileInfo,
+  APISegmentationLayer,
   VoxelSize,
 } from "types/api_types";
 import {
@@ -70,6 +77,7 @@ import {
   getMagInfo,
   getMappingInfo,
   getMaybeSegmentIndexAvailability,
+  getSegmentationLayers,
   getVisibleSegmentationLayer,
 } from "viewer/model/accessors/dataset_accessor";
 import { globalToLayerTransformedPosition } from "viewer/model/accessors/dataset_layer_transformation_accessor";
@@ -183,6 +191,8 @@ type Props = {
   isRotated: boolean;
   segments: SegmentMap | null | undefined;
   maybeUnmappedSegmentId: number | null;
+  targetSegmentationLayer: APISegmentationLayer | null | undefined;
+  deleteSegmentFromDataset: (segmentId: number) => void;
 };
 
 type NodeContextMenuOptionsProps = Props & {
@@ -1034,6 +1044,8 @@ function getNoNodeContextMenuOptions(props: NoNodeContextMenuProps): ItemType[] 
     allowUpdate,
     isRotated,
     maybeUnmappedSegmentId,
+    targetSegmentationLayer,
+    deleteSegmentFromDataset,
   } = props;
   const { globalPosition } = contextInfo;
 
@@ -1449,6 +1461,13 @@ function getNoNodeContextMenuOptions(props: NoNodeContextMenuProps): ItemType[] 
           segmentIdAtPosition !== 0 ? toggleSegmentVisibilityItem : null,
           segmentIdAtPosition !== 0 ? showAllSegmentsItem : null,
           focusInSegmentListItem,
+          segmentIdAtPosition !== 0 && targetSegmentationLayer != null
+            ? {
+                key: "delete-segment-from-dataset",
+                onClick: () => deleteSegmentFromDataset(segmentIdAtPosition),
+                label: "Delete Segment From Dataset",
+              }
+            : null,
           loadPrecomputedMeshItem,
           computeMeshAdHocItem,
           allowUpdate && !disabledVolumeInfo.FILL_CELL.isDisabled
@@ -1606,6 +1625,9 @@ function getInfoMenuItem(
 }
 
 function ContextMenuInner() {
+  const targetSegmentationLayer = useWkSelector(
+    (state) => getVisibleSegmentationLayer(state) ?? getSegmentationLayers(state.dataset)[0] ?? null,
+  );
   const visibleSegmentationLayer = useWkSelector(getVisibleSegmentationLayer);
   const activeMappingByLayer = useWkSelector(
     (state) => state.temporaryConfiguration.activeMappingByLayer,
@@ -1621,6 +1643,7 @@ function ContextMenuInner() {
   const dataset = useWkSelector((state) => state.dataset);
   const allowUpdate = useWkSelector((state) => state.annotation.isUpdatingCurrentlyAllowed);
   const isFlycamRotated = useWkSelector((state) => isRotated(state.flycam));
+  const [activeDeleteDatasetJobId, setActiveDeleteDatasetJobId] = useState<string | null>(null);
 
   const currentMeshFile = useWkSelector((state) =>
     visibleSegmentationLayer != null
@@ -1671,6 +1694,33 @@ function ContextMenuInner() {
     additionalCoordinates,
     contextInfo,
     maybeUnmappedSegmentId,
+    targetSegmentationLayer,
+    deleteSegmentFromDataset: (segmentId: number) => {
+      if (targetSegmentationLayer == null) {
+        return;
+      }
+
+      Modal.confirm({
+        content: `Delete segment ${segmentId} from the dataset? This starts a background job that creates or updates a corrected child dataset. The original dataset stays unchanged.`,
+        okText: "Start delete job",
+        okType: "danger",
+        onOk: async () => {
+          const job = await startDeleteSegmentFromDatasetJob(
+            dataset.id,
+            targetSegmentationLayer.name,
+            segmentId,
+          );
+          setActiveDeleteDatasetJobId(job.id);
+          Toast.info(
+            <span>
+              Delete-segment job started in the background. You can keep proofreading while it runs.
+              <br />
+              See <a href="/jobs">Processing Jobs</a> for details.
+            </span>,
+          );
+        },
+      });
+    },
   };
 
   const {
@@ -1689,6 +1739,60 @@ function ContextMenuInner() {
   };
 
   const inputRef = useContext(ContextMenuContext);
+
+  useEffect(() => {
+    if (activeDeleteDatasetJobId == null) {
+      return;
+    }
+
+    let cancelled = false;
+    let timeoutId: number | null = null;
+
+    const poll = async () => {
+      const job = await getJob(activeDeleteDatasetJobId);
+      if (cancelled) {
+        return;
+      }
+
+      if (job.state === "SUCCESS") {
+        setActiveDeleteDatasetJobId(null);
+        Toast.success(
+          <span>
+            Corrected dataset is ready.{" "}
+            {job.resultLink != null ? (
+              <a
+                href={job.resultLink}
+                onClick={(event) => {
+                  event.preventDefault();
+                  window.location.assign(job.resultLink || "/");
+                }}
+              >
+                Open corrected dataset.
+              </a>
+            ) : null}
+          </span>,
+        );
+        return;
+      }
+
+      if (job.state === "FAILURE") {
+        setActiveDeleteDatasetJobId(null);
+        Toast.info("Deleting the segment from the dataset failed. See Processing Jobs for details.");
+        return;
+      }
+
+      timeoutId = window.setTimeout(poll, 5000);
+    };
+
+    timeoutId = window.setTimeout(poll, 5000);
+
+    return () => {
+      cancelled = true;
+      if (timeoutId != null) {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [activeDeleteDatasetJobId]);
 
   const segmentIdAtPosition = globalPosition != null ? getSegmentIdForPosition(globalPosition) : 0;
 

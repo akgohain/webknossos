@@ -821,6 +821,7 @@ export enum APIJobCommand {
   INFER_MITOCHONDRIA = "infer_mitochondria",
   INFER_INSTANCES = "infer_instances",
   MATERIALIZE_VOLUME_ANNOTATION = "materialize_volume_annotation",
+  DELETE_SEGMENT_FROM_DATASET = "delete_segment_from_dataset",
   TRAIN_NEURON_MODEL = "train_neuron_model",
   TRAIN_INSTANCE_MODEL = "train_instance_model",
   // Only used for backwards compatibility, e.g. to display results.
@@ -845,6 +846,7 @@ export type ApiJobArgs = {
   readonly annotationId: string | null | undefined;
   readonly annotationLayerName: string | null | undefined;
   readonly layerName: string | null | undefined;
+  readonly segmentId: number | null | undefined;
   readonly modelId: string | null | undefined;
   readonly boundingBox: string | null | undefined;
   readonly ndBoundingBox: WkLibsNdBoundingBox | null | undefined;
