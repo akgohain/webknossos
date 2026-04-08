@@ -850,6 +850,8 @@ export function DatasetTags({
   onClickTag?: (t: string) => void;
   updateDataset: (datasetId: string, updater: DatasetUpdater) => void;
 }) {
+  const visibleTags = dataset.tags.filter((tag) => !tag.startsWith("wk_delete_"));
+
   const editTagFromDataset = (
     shouldAddTag: boolean,
     tag: string,
@@ -882,7 +884,7 @@ export function DatasetTags({
 
   return (
     <Space>
-      {dataset.tags.map((tag) => (
+      {visibleTags.map((tag) => (
         <CategorizationLabel
           tag={tag}
           key={tag}

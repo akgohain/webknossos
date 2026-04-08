@@ -60,6 +60,7 @@ class JobService @Inject()(wkConf: WkConf,
   private val localDeleteSegmentEc: ExecutionContext =
     ExecutionContext.fromExecutor(localDeleteSegmentExecutor)
   private val deleteLineageTag = "wk_delete_lineage"
+  private val deleteInternalTag = "wk_delete_internal"
 
   private lazy val Mailer =
     actorSystem.actorSelection("/user/mailActor")
@@ -279,6 +280,7 @@ class JobService @Inject()(wkConf: WkConf,
           case Full(_) => ()
           case f: Failure =>
             logger.error(s"Local job ${job._id} failed: $f")
+            Await.result(cleanUpFailedDeleteSegmentJob(job).futureBox, Duration.Inf)
             Await.result(
               updateJobStatusTracked(
                 job._id,
@@ -289,6 +291,7 @@ class JobService @Inject()(wkConf: WkConf,
             ()
           case Empty =>
             logger.error(s"Local job ${job._id} failed with empty result.")
+            Await.result(cleanUpFailedDeleteSegmentJob(job).futureBox, Duration.Inf)
             Await.result(
               updateJobStatusTracked(
                 job._id,
@@ -325,7 +328,8 @@ class JobService @Inject()(wkConf: WkConf,
         job._id,
         JobStatus(Some(job._id.toString), JobState.STARTED, None, Some(startedAt), None))
       datasetId <- ObjectId.fromString(job.args.value("dataset_id").as[String]) ?~> "job.dataset.notFound"
-      rootDataset <- datasetDAO.findOne(datasetId)(GlobalAccessContext) ?~> "dataset.notFound"
+      requestedDataset <- datasetDAO.findOne(datasetId)(GlobalAccessContext) ?~> "dataset.notFound"
+      rootDataset <- resolveDeleteLineageRoot(requestedDataset)
       layerName = job.args.value("layer_name").as[String]
       segmentId = job.args.value("segment_id").as[Long]
       _ <- Fox.fromBool(segmentId > 0) ?~> "job.deleteSegmentFromDataset.invalidSegmentId"
@@ -336,6 +340,7 @@ class JobService @Inject()(wkConf: WkConf,
       _ <- runDeleteSegmentPython(copiedDatasetPath, layerName, segmentId)
       importedDataset <- importCorrectedDataset(rootDataset, correctedDirectoryName)
       _ <- inheritCorrectedDatasetProperties(importedDataset, rootDataset, currentBaseDataset, correctedDatasetName, segmentId, owner, job)
+      _ <- retireSupersededDeleteLineageDatasets(rootDataset, importedDataset)
       _ <- updateJobStatusTracked(
         job._id,
         JobStatus(Some(job._id.toString),
@@ -357,17 +362,24 @@ class JobService @Inject()(wkConf: WkConf,
                                                includeSubfolders = true,
                                                limitOpt = None)(GlobalAccessContext)
       latest = datasets
-        .filter(ds => ds.tags.contains(deleteLineageTag) && ds.tags.contains(deleteRootTag(rootDataset._id)))
+        .filter(ds =>
+          ds.isUsable && ds.tags.contains(deleteLineageTag) && ds.tags.contains(deleteRootTag(rootDataset._id)))
         .sortBy(_.created.epochMillis)
         .lastOption
     } yield latest.getOrElse(rootDataset)
 
-  def buildCorrectedDatasetName(rootDatasetName: String, segmentId: Long): String = {
-    val ts = java.time.ZonedDateTime
-      .now(java.time.ZoneOffset.UTC)
-      .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-    s"${rootDatasetName}__delseg_${segmentId}__$ts"
-  }
+  private def resolveDeleteLineageRoot(dataset: Dataset): Fox[Dataset] =
+    extractDeleteMetadataValues(dataset, "wk_delete_root_dataset_id").lastOption match {
+      case Some(rootId) if rootId != dataset._id.toString =>
+        ObjectId.fromString(rootId)
+          .flatMap(datasetDAO.findOne(_)(GlobalAccessContext))
+          .flatMap(resolveDeleteLineageRoot)
+          .orElse(Fox.successful(dataset))
+      case _ => Fox.successful(dataset)
+    }
+
+  def buildCorrectedDatasetName(rootDatasetName: String, segmentId: Long): String =
+    s"$rootDatasetName (corrected)"
 
   def createCorrectedDatasetCopy(baseDataset: Dataset, correctedDirectoryName: String): Fox[String] = {
     val baseDirectory = wkConf.Datastore.baseDirectory.getOrElse("/webknossos/binaryData")
@@ -416,8 +428,12 @@ class JobService @Inject()(wkConf: WkConf,
     implicit val ctx: DBAccessContext = GlobalAccessContext
     val inheritedTags =
       (rootDataset.tags.filterNot(_.startsWith("wk_delete_root:")) ++ currentBaseDataset.tags.filterNot(
-        _.startsWith("wk_delete_root:")) ++ List(deleteLineageTag, deleteRootTag(rootDataset._id))).distinct
-    val inheritedMetadata = rootDataset.metadata.value ++ currentBaseDataset.metadata.value ++ Seq(
+        _.startsWith("wk_delete_root:")).filterNot(_ == deleteInternalTag) ++ List(
+        deleteLineageTag,
+        deleteInternalTag,
+        deleteRootTag(rootDataset._id))).distinct
+    val inheritedMetadata = (dropDeleteMetadata(rootDataset.metadata.value.toList) ++ dropDeleteMetadata(
+      currentBaseDataset.metadata.value.toList)).distinct ++ List(
       stringMetadata("wk_delete_root_dataset_id", rootDataset._id.toString),
       stringMetadata("wk_delete_parent_dataset_id", currentBaseDataset._id.toString),
       stringMetadata("wk_delete_segment_id", segmentId.toString),
@@ -440,6 +456,62 @@ class JobService @Inject()(wkConf: WkConf,
     } yield ()
   }
 
+  private def listDeleteLineageDatasets(rootDataset: Dataset): Fox[List[Dataset]] =
+    for {
+      datasets <- datasetDAO.findAllWithSearch(isActiveOpt = None,
+                                               isUnreported = None,
+                                               organizationIdOpt = Some(rootDataset._organization),
+                                               folderIdOpt = None,
+                                               uploaderIdOpt = None,
+                                               searchQuery = None,
+                                               includeSubfolders = true,
+                                               limitOpt = None)(GlobalAccessContext)
+    } yield datasets.filter(ds => ds.tags.contains(deleteLineageTag) && ds.tags.contains(deleteRootTag(rootDataset._id)))
+
+  private def retireSupersededDeleteLineageDatasets(rootDataset: Dataset, keptDataset: Dataset): Fox[Unit] =
+    for {
+      lineageDatasets <- listDeleteLineageDatasets(rootDataset)
+      superseded = lineageDatasets.filterNot(_._id == keptDataset._id)
+      _ <- Fox.serialCombined(superseded)(retireDeleteLineageDataset(_, rootDataset._dataStore))
+    } yield ()
+
+  private def retireDeleteLineageDataset(dataset: Dataset, dataStoreName: String): Fox[Unit] =
+    for {
+      dataStore <- dataStoreDAO.findOneByName(dataStoreName.trim)(GlobalAccessContext) ?~> "datastore.notFound"
+      dataStoreClient = new WKRemoteDataStoreClient(dataStore, rpc)
+      _ <- ignoreFailure(dataStoreClient.deleteOnDisk(dataset._id).map(_ => ()))
+      _ <- datasetDAO.deleteDataset(dataset._id, onlyMarkAsDeleted = true)
+    } yield ()
+
+  private def cleanUpFailedDeleteSegmentJob(job: Job): Fox[Unit] =
+    if (job.command != JobCommand.delete_segment_from_dataset) Fox.successful(())
+    else {
+      val organizationId = job.args.value("organization_id").as[String]
+      val baseDirectory = wkConf.Datastore.baseDirectory.getOrElse("/webknossos/binaryData")
+      val organizationPath = s"$baseDirectory/$organizationId"
+      for {
+        _ <- ignoreFailure(
+          runShellCommand(
+            s"""find "$organizationPath" -maxdepth 1 -mindepth 1 -name '*-${job._id}' -exec rm -rf {} +"""))
+        datasets <- datasetDAO.findAllWithSearch(isActiveOpt = None,
+                                                 isUnreported = None,
+                                                 organizationIdOpt = Some(organizationId),
+                                                 folderIdOpt = None,
+                                                 uploaderIdOpt = None,
+                                                 searchQuery = None,
+                                                 includeSubfolders = true,
+                                                 limitOpt = None)(GlobalAccessContext)
+        failedDatasets = datasets.filter(_.directoryName.endsWith(job._id.toString))
+        _ <- Fox.serialCombined(failedDatasets)(dataset => datasetDAO.deleteDataset(dataset._id, onlyMarkAsDeleted = true))
+      } yield ()
+    }
+
+  private def ignoreFailure(fox: Fox[Unit]): Fox[Unit] =
+    fox.shiftBox.flatMap {
+      case Full(_) => Fox.successful(())
+      case _       => Fox.successful(())
+    }
+
   private def runShellCommand(command: String): Fox[Unit] =
     Fox.fromFuture(Future {
       val exitCode = Process(Seq("bash", "-lc", command)).!
@@ -457,6 +529,17 @@ class JobService @Inject()(wkConf: WkConf,
 
   private def stringMetadata(key: String, value: String): JsValue =
     Json.obj("type" -> "string", "key" -> key, "value" -> value)
+
+  private def dropDeleteMetadata(metadata: List[JsValue]): List[JsValue] =
+    metadata.filterNot(obj => (obj \ "key").asOpt[String].exists(_.startsWith("wk_delete_")))
+
+  private def extractDeleteMetadataValues(dataset: Dataset, key: String): Seq[String] =
+    dataset.metadata.value.toSeq.flatMap(obj =>
+      for {
+        metadataKey <- (obj \ "key").asOpt[String]
+        metadataValue <- (obj \ "value").asOpt[String]
+        if metadataKey == key
+      } yield metadataValue)
 
   def assertBoundingBoxLimits(boundingBox: String, mag: Option[String]): Fox[Unit] =
     for {
