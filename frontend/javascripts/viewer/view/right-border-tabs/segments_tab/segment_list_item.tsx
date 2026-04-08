@@ -577,9 +577,7 @@ function _SegmentListItem({
           },
           disabled:
             activeVolumeTracing == null ||
-            !activeVolumeTracing.hasSegmentIndex ||
-            // Not supported for fallback layers, yet.
-            activeVolumeTracing.fallbackLayer != null,
+            !activeVolumeTracing.hasSegmentIndex,
           label: "Delete Segment's Data",
         },
       ],
