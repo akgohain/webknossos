@@ -2,9 +2,11 @@ package models.job
 
 import com.scalableminds.util.accesscontext.{DBAccessContext, GlobalAccessContext}
 import com.scalableminds.util.geometry.BoundingBox
+import com.scalableminds.util.io.PathUtils
 import com.scalableminds.util.mvc.Formatter
 import com.scalableminds.util.objectid.ObjectId
 import com.scalableminds.util.time.Instant
+import com.scalableminds.util.tools.Box.tryo
 import com.scalableminds.util.tools.{Empty, Failure, Fox, FoxImplicits}
 import com.scalableminds.webknossos.datastore.rpc.RPC
 import com.typesafe.scalalogging.LazyLogging
@@ -18,15 +20,17 @@ import models.user.{MultiUserDAO, User, UserDAO, UserService}
 import com.scalableminds.util.tools.Full
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.pattern.after
+import org.apache.commons.io.FileUtils
 import play.api.libs.json.{JsArray, JsObject, JsValue, Json}
 import security.WkSilhouetteEnvironment
 import telemetry.SlackNotificationService
 import utils.WkConf
 
 import javax.inject.Inject
+import java.nio.file.Path
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
-import scala.sys.process.Process
+import scala.sys.process.{Process, ProcessLogger}
 import java.util.concurrent.Executors
 import com.scalableminds.util.tools.TextUtils
 
@@ -61,6 +65,14 @@ class JobService @Inject()(wkConf: WkConf,
     ExecutionContext.fromExecutor(localDeleteSegmentExecutor)
   private val deleteLineageTag = "wk_delete_lineage"
   private val deleteInternalTag = "wk_delete_internal"
+  private val deleteUploadingDir = ".uploading"
+  private val deleteHistorySegmentIdsKey = "wk_delete_history_segment_ids"
+  private val deleteHistoryJobIdsKey = "wk_delete_history_job_ids"
+  private val deleteHistoryRequestedAtKey = "wk_delete_history_requested_at"
+  private val deleteCurrentCorrectedDatasetIdKey = "wk_delete_current_corrected_dataset_id"
+  private val deleteRootDatasetIdKey = "wk_delete_root_dataset_id"
+  private val deleteParentDatasetIdKey = "wk_delete_parent_dataset_id"
+  private val deleteLatestSegmentIdKey = "wk_delete_latest_segment_id"
 
   private lazy val Mailer =
     actorSystem.actorSelection("/user/mailActor")
@@ -282,22 +294,26 @@ class JobService @Inject()(wkConf: WkConf,
             logger.error(s"Local job ${job._id} failed: $f")
             Await.result(cleanUpFailedDeleteSegmentJob(job).futureBox, Duration.Inf)
             Await.result(
-              updateJobStatusTracked(
-                job._id,
-                JobStatus(Some(job._id.toString), JobState.FAILURE, None, Some(Instant.now), Some(Instant.now))
-              ).futureBox,
-              Duration.Inf,
+              updateJobStatusTracked(job._id,
+                                     JobStatus(Some(job._id.toString),
+                                               JobState.FAILURE,
+                                               Some(renderDeleteFailure(f)),
+                                               Some(Instant.now),
+                                               Some(Instant.now))).futureBox,
+              Duration.Inf
             )
             ()
           case Empty =>
             logger.error(s"Local job ${job._id} failed with empty result.")
             Await.result(cleanUpFailedDeleteSegmentJob(job).futureBox, Duration.Inf)
             Await.result(
-              updateJobStatusTracked(
-                job._id,
-                JobStatus(Some(job._id.toString), JobState.FAILURE, None, Some(Instant.now), Some(Instant.now))
-              ).futureBox,
-              Duration.Inf,
+              updateJobStatusTracked(job._id,
+                                     JobStatus(Some(job._id.toString),
+                                               JobState.FAILURE,
+                                               Some("The corrected dataset job ended without returning a result."),
+                                               Some(Instant.now),
+                                               Some(Instant.now))).futureBox,
+              Duration.Inf
             )
             ()
         }
@@ -323,6 +339,7 @@ class JobService @Inject()(wkConf: WkConf,
 
   private def runDeleteSegmentFromDatasetJob(job: Job, owner: User): Fox[Unit] = {
     val startedAt = Instant.now
+    val requestedAt = Instant.now
     for {
       _ <- updateJobStatusTracked(
         job._id,
@@ -336,10 +353,19 @@ class JobService @Inject()(wkConf: WkConf,
       currentBaseDataset <- resolveCurrentDeleteLineageBase(rootDataset)
       correctedDatasetName = buildCorrectedDatasetName(rootDataset.name, segmentId)
       correctedDirectoryName = generateDirectoryName(correctedDatasetName, job._id)
-      copiedDatasetPath <- createCorrectedDatasetCopy(currentBaseDataset, correctedDirectoryName)
-      _ <- runDeleteSegmentPython(copiedDatasetPath, layerName, segmentId)
+      stagedDatasetPath <- createCorrectedDatasetCopy(currentBaseDataset, correctedDirectoryName, job._id)
+      _ <- runDeleteSegmentPython(stagedDatasetPath.toString, layerName, segmentId)
+      _ <- promoteCorrectedDatasetFromStaging(rootDataset._organization, correctedDirectoryName, job._id)
       importedDataset <- importCorrectedDataset(rootDataset, correctedDirectoryName)
-      _ <- inheritCorrectedDatasetProperties(importedDataset, rootDataset, currentBaseDataset, correctedDatasetName, segmentId, owner, job)
+      _ <- inheritCorrectedDatasetProperties(importedDataset,
+                                             rootDataset,
+                                             currentBaseDataset,
+                                             correctedDatasetName,
+                                             segmentId,
+                                             owner,
+                                             job,
+                                             requestedAt)
+      _ <- updateRootDatasetDeleteLineageProperties(rootDataset, importedDataset, currentBaseDataset, segmentId, owner, job, requestedAt)
       _ <- retireSupersededDeleteLineageDatasets(rootDataset, importedDataset)
       _ <- updateJobStatusTracked(
         job._id,
@@ -352,6 +378,20 @@ class JobService @Inject()(wkConf: WkConf,
   }
 
   def resolveCurrentDeleteLineageBase(rootDataset: Dataset): Fox[Dataset] =
+    extractDeleteMetadataStrings(rootDataset, deleteCurrentCorrectedDatasetIdKey).lastOption match {
+      case Some(datasetId) if datasetId != rootDataset._id.toString =>
+        ObjectId
+          .fromString(datasetId)
+          .flatMap(datasetDAO.findOne(_)(GlobalAccessContext))
+          .shiftBox
+          .flatMap {
+            case Full(dataset) if dataset.isUsable => Fox.successful(dataset)
+            case _                                 => resolveCurrentDeleteLineageBaseByScan(rootDataset)
+          }
+      case _ => resolveCurrentDeleteLineageBaseByScan(rootDataset)
+    }
+
+  private def resolveCurrentDeleteLineageBaseByScan(rootDataset: Dataset): Fox[Dataset] =
     for {
       datasets <- datasetDAO.findAllWithSearch(isActiveOpt = None,
                                                isUnreported = None,
@@ -369,7 +409,7 @@ class JobService @Inject()(wkConf: WkConf,
     } yield latest.getOrElse(rootDataset)
 
   private def resolveDeleteLineageRoot(dataset: Dataset): Fox[Dataset] =
-    extractDeleteMetadataValues(dataset, "wk_delete_root_dataset_id").lastOption match {
+    extractDeleteMetadataStrings(dataset, deleteRootDatasetIdKey).lastOption match {
       case Some(rootId) if rootId != dataset._id.toString =>
         ObjectId.fromString(rootId)
           .flatMap(datasetDAO.findOne(_)(GlobalAccessContext))
@@ -381,19 +421,28 @@ class JobService @Inject()(wkConf: WkConf,
   def buildCorrectedDatasetName(rootDatasetName: String, segmentId: Long): String =
     s"$rootDatasetName (corrected)"
 
-  def createCorrectedDatasetCopy(baseDataset: Dataset, correctedDirectoryName: String): Fox[String] = {
-    val baseDirectory = wkConf.Datastore.baseDirectory.getOrElse("/webknossos/binaryData")
-    val sourcePath = s"$baseDirectory/${baseDataset._organization}/${baseDataset.directoryName}"
-    val targetPath = s"$baseDirectory/${baseDataset._organization}/$correctedDirectoryName"
-    val command =
-      s"""set -euo pipefail; rm -rf "$targetPath"; mkdir -p "$targetPath"; cp -a "$sourcePath/." "$targetPath/""""
-    runShellCommand(command).map(_ => targetPath)
+  def createCorrectedDatasetCopy(baseDataset: Dataset, correctedDirectoryName: String, jobId: ObjectId): Fox[Path] = {
+    val sourcePath = liveDatasetPath(baseDataset._organization, baseDataset.directoryName)
+    val stagingRoot = deleteStagingRootPath(baseDataset._organization, jobId)
+    val stagedDatasetPath = stagingRoot.resolve(correctedDirectoryName)
+    for {
+      _ <- Fox.fromBool(sourcePath.toFile.exists()) ?~> s"job.deleteSegmentFromDataset.sourceDatasetMissing:$sourcePath"
+      _ <- ignoreFailure(deleteDirectoryPath(stagingRoot))
+      _ <- PathUtils.ensureDirectoryBox(stagedDatasetPath.getParent).toFox ?~> "job.deleteSegmentFromDataset.stagingDirectoryCreationFailed"
+      _ <- tryo(FileUtils.copyDirectory(sourcePath.toFile, stagedDatasetPath.toFile)).toFox ?~> "job.deleteSegmentFromDataset.copyFailed"
+    } yield stagedDatasetPath
   }
 
   def runDeleteSegmentPython(datasetPath: String, layerName: String, segmentId: Long): Fox[Unit] = {
-    val command =
-      s"python3 /webknossos/tools/datasets/delete_segment_from_dataset.py --dataset-path '$datasetPath' --layer-name '$layerName' --segment-id '$segmentId'"
-    runShellCommand(command)
+    runProcess(
+      Seq("python3",
+          "/webknossos/tools/datasets/delete_segment_from_dataset.py",
+          "--dataset-path",
+          datasetPath,
+          "--layer-name",
+          layerName,
+          "--segment-id",
+          segmentId.toString))
   }
 
   def importCorrectedDataset(rootDataset: Dataset, correctedDirectoryName: String): Fox[Dataset] =
@@ -404,6 +453,19 @@ class JobService @Inject()(wkConf: WkConf,
       imported <- waitForImportedDataset(correctedDirectoryName, rootDataset._organization)
       _ <- dataStoreClient.invalidateDatasetInDSCache(imported._id)
     } yield imported
+
+  private def promoteCorrectedDatasetFromStaging(organizationId: String,
+                                                 correctedDirectoryName: String,
+                                                 jobId: ObjectId): Fox[Unit] = {
+    val stagedDatasetPath = deleteStagingRootPath(organizationId, jobId).resolve(correctedDirectoryName)
+    val targetDatasetPath = liveDatasetPath(organizationId, correctedDirectoryName)
+    for {
+      _ <- Fox.fromBool(stagedDatasetPath.toFile.exists()) ?~> s"job.deleteSegmentFromDataset.stagedDatasetMissing:$stagedDatasetPath"
+      _ <- Fox.fromBool(!targetDatasetPath.toFile.exists()) ?~> s"job.deleteSegmentFromDataset.targetAlreadyExists:$targetDatasetPath"
+      _ <- tryo(FileUtils.moveDirectory(stagedDatasetPath.toFile, targetDatasetPath.toFile)).toFox ?~> "job.deleteSegmentFromDataset.promoteFailed"
+      _ <- ignoreFailure(deleteDirectoryPath(deleteStagingRootPath(organizationId, jobId)))
+    } yield ()
+  }
 
   private def waitForImportedDataset(directoryName: String, organizationId: String): Fox[Dataset] = {
     def recurse(until: Instant): Fox[Dataset] =
@@ -424,8 +486,16 @@ class JobService @Inject()(wkConf: WkConf,
                                         correctedDatasetName: String,
                                         segmentId: Long,
                                         owner: User,
-                                        job: Job): Fox[Unit] = {
+                                        job: Job,
+                                        requestedAt: Instant): Fox[Unit] = {
     implicit val ctx: DBAccessContext = GlobalAccessContext
+    val lineageMetadata = buildDeleteLineageMetadata(rootDataset,
+                                                     currentBaseDataset,
+                                                     importedDataset._id.toString,
+                                                     segmentId,
+                                                     owner,
+                                                     job,
+                                                     requestedAt)
     val inheritedTags =
       (rootDataset.tags.filterNot(_.startsWith("wk_delete_root:")) ++ currentBaseDataset.tags.filterNot(
         _.startsWith("wk_delete_root:")).filterNot(_ == deleteInternalTag) ++ List(
@@ -433,14 +503,7 @@ class JobService @Inject()(wkConf: WkConf,
         deleteInternalTag,
         deleteRootTag(rootDataset._id))).distinct
     val inheritedMetadata = (dropDeleteMetadata(rootDataset.metadata.value.toList) ++ dropDeleteMetadata(
-      currentBaseDataset.metadata.value.toList)).distinct ++ List(
-      stringMetadata("wk_delete_root_dataset_id", rootDataset._id.toString),
-      stringMetadata("wk_delete_parent_dataset_id", currentBaseDataset._id.toString),
-      stringMetadata("wk_delete_segment_id", segmentId.toString),
-      stringMetadata("wk_delete_job_id", job._id.toString),
-      stringMetadata("wk_delete_requested_by", owner._id.toString),
-      stringMetadata("wk_delete_requested_at", Instant.now.toString),
-    )
+      currentBaseDataset.metadata.value.toList)).distinct ++ lineageMetadata
     for {
       _ <- datasetDAO.updateFields(importedDataset._id,
                                    rootDataset.description,
@@ -454,6 +517,32 @@ class JobService @Inject()(wkConf: WkConf,
       teamIds <- teamDAO.findAllowedTeamIdsForDataset(rootDataset._id)
       _ <- teamDAO.updateAllowedTeamsForDataset(importedDataset._id, teamIds)
     } yield ()
+  }
+
+  private def updateRootDatasetDeleteLineageProperties(rootDataset: Dataset,
+                                                       importedDataset: Dataset,
+                                                       currentBaseDataset: Dataset,
+                                                       segmentId: Long,
+                                                       owner: User,
+                                                       job: Job,
+                                                       requestedAt: Instant): Fox[Unit] = {
+    implicit val ctx: DBAccessContext = GlobalAccessContext
+    val rootMetadata =
+      dropDeleteMetadata(rootDataset.metadata.value.toList) ++ buildDeleteLineageMetadata(rootDataset,
+                                                                                           currentBaseDataset,
+                                                                                           importedDataset._id.toString,
+                                                                                           segmentId,
+                                                                                           owner,
+                                                                                           job,
+                                                                                           requestedAt)
+    datasetDAO.updateFields(rootDataset._id,
+                            rootDataset.description,
+                            Some(rootDataset.name),
+                            rootDataset.sortingKey,
+                            rootDataset.isPublic,
+                            rootDataset.tags.filterNot(_ == deleteInternalTag),
+                            JsArray(rootMetadata),
+                            rootDataset._folder)
   }
 
   private def listDeleteLineageDatasets(rootDataset: Dataset): Fox[List[Dataset]] =
@@ -487,12 +576,12 @@ class JobService @Inject()(wkConf: WkConf,
     if (job.command != JobCommand.delete_segment_from_dataset) Fox.successful(())
     else {
       val organizationId = job.args.value("organization_id").as[String]
-      val baseDirectory = wkConf.Datastore.baseDirectory.getOrElse("/webknossos/binaryData")
-      val organizationPath = s"$baseDirectory/$organizationId"
+      val organizationPath = organizationRootPath(organizationId)
       for {
-        _ <- ignoreFailure(
-          runShellCommand(
-            s"""find "$organizationPath" -maxdepth 1 -mindepth 1 -name '*-${job._id}' -exec rm -rf {} +"""))
+        _ <- ignoreFailure(deleteDirectoryPath(deleteStagingRootPath(organizationId, job._id)))
+        organizationDirs <- listDirectoriesOrEmpty(organizationPath)
+        _ <- Fox.serialCombined(organizationDirs.filter(_.getFileName.toString.endsWith(job._id.toString)))(
+          deleteDirectoryPath)
         datasets <- datasetDAO.findAllWithSearch(isActiveOpt = None,
                                                  isUnreported = None,
                                                  organizationIdOpt = Some(organizationId),
@@ -512,10 +601,29 @@ class JobService @Inject()(wkConf: WkConf,
       case _       => Fox.successful(())
     }
 
-  private def runShellCommand(command: String): Fox[Unit] =
+  private def runProcess(command: Seq[String]): Fox[Unit] =
     Fox.fromFuture(Future {
-      val exitCode = Process(Seq("bash", "-lc", command)).!
-      if (exitCode != 0) throw new IllegalStateException(s"Shell command failed with exit code $exitCode: $command")
+      val stdout = new StringBuilder()
+      val stderr = new StringBuilder()
+      val processLogger = ProcessLogger(
+        line => {
+          if (stdout.length < 8000) {
+            stdout.append(line).append("\n")
+          }
+        },
+        line => {
+          if (stderr.length < 8000) {
+            stderr.append(line).append("\n")
+          }
+        }
+      )
+      val exitCode = Process(command).!(processLogger)
+      if (exitCode != 0) {
+        val output = List(stderr.toString.trim, stdout.toString.trim).filter(_.nonEmpty).mkString(" | ")
+        val outputLabel = if (output.nonEmpty) s": $output" else ""
+        throw new IllegalStateException(
+          s"Shell command failed with exit code $exitCode: ${command.mkString(" ")}$outputLabel")
+      }
       ()
     })
 
@@ -530,16 +638,80 @@ class JobService @Inject()(wkConf: WkConf,
   private def stringMetadata(key: String, value: String): JsValue =
     Json.obj("type" -> "string", "key" -> key, "value" -> value)
 
+  private def stringListMetadata(key: String, values: Seq[String]): JsValue =
+    Json.obj("type" -> "string[]", "key" -> key, "value" -> values)
+
   private def dropDeleteMetadata(metadata: List[JsValue]): List[JsValue] =
     metadata.filterNot(obj => (obj \ "key").asOpt[String].exists(_.startsWith("wk_delete_")))
 
-  private def extractDeleteMetadataValues(dataset: Dataset, key: String): Seq[String] =
-    dataset.metadata.value.toSeq.flatMap(obj =>
-      for {
-        metadataKey <- (obj \ "key").asOpt[String]
-        metadataValue <- (obj \ "value").asOpt[String]
-        if metadataKey == key
-      } yield metadataValue)
+  private def extractDeleteMetadataStrings(dataset: Dataset, key: String): Seq[String] =
+    dataset.metadata.value.toSeq.flatMap { obj =>
+      (obj \ "key").asOpt[String] match {
+        case Some(metadataKey) if metadataKey == key =>
+          (obj \ "value").asOpt[String].toSeq ++
+            (obj \ "value").asOpt[Seq[String]].getOrElse(Seq.empty)
+        case _ => Seq.empty
+      }
+    }
+
+  private def buildDeleteLineageMetadata(rootDataset: Dataset,
+                                         currentBaseDataset: Dataset,
+                                         currentCorrectedDatasetId: String,
+                                         segmentId: Long,
+                                         owner: User,
+                                         job: Job,
+                                         requestedAt: Instant): List[JsValue] = {
+    val segmentHistory =
+      (extractDeleteMetadataStrings(rootDataset, deleteHistorySegmentIdsKey) ++
+        extractDeleteMetadataStrings(rootDataset, "wk_delete_segment_id") ++
+        extractDeleteMetadataStrings(currentBaseDataset, deleteHistorySegmentIdsKey) ++
+        extractDeleteMetadataStrings(currentBaseDataset, "wk_delete_segment_id") :+
+        segmentId.toString).filter(_.nonEmpty).distinct
+    val jobHistory =
+      (extractDeleteMetadataStrings(rootDataset, deleteHistoryJobIdsKey) ++
+        extractDeleteMetadataStrings(rootDataset, "wk_delete_job_id") ++
+        extractDeleteMetadataStrings(currentBaseDataset, deleteHistoryJobIdsKey) ++
+        extractDeleteMetadataStrings(currentBaseDataset, "wk_delete_job_id") :+
+        job._id.toString).filter(_.nonEmpty).distinct
+    val requestedAtHistory =
+      (extractDeleteMetadataStrings(rootDataset, deleteHistoryRequestedAtKey) ++
+        extractDeleteMetadataStrings(rootDataset, "wk_delete_requested_at") ++
+        extractDeleteMetadataStrings(currentBaseDataset, deleteHistoryRequestedAtKey) ++
+        extractDeleteMetadataStrings(currentBaseDataset, "wk_delete_requested_at") :+
+        requestedAt.toString).filter(_.nonEmpty).distinct
+
+    List(
+      stringMetadata(deleteRootDatasetIdKey, rootDataset._id.toString),
+      stringMetadata(deleteParentDatasetIdKey, currentBaseDataset._id.toString),
+      stringMetadata(deleteCurrentCorrectedDatasetIdKey, currentCorrectedDatasetId),
+      stringMetadata(deleteLatestSegmentIdKey, segmentId.toString),
+      stringMetadata("wk_delete_requested_by", owner._id.toString),
+      stringListMetadata(deleteHistorySegmentIdsKey, segmentHistory),
+      stringListMetadata(deleteHistoryJobIdsKey, jobHistory),
+      stringListMetadata(deleteHistoryRequestedAtKey, requestedAtHistory),
+    )
+  }
+
+  private def organizationRootPath(organizationId: String): Path =
+    Path.of(wkConf.Datastore.baseDirectory.getOrElse("/webknossos/binaryData"), organizationId)
+
+  private def liveDatasetPath(organizationId: String, directoryName: String): Path =
+    organizationRootPath(organizationId).resolve(directoryName)
+
+  private def deleteStagingRootPath(organizationId: String, jobId: ObjectId): Path =
+    organizationRootPath(organizationId).resolve(deleteUploadingDir).resolve(s"wk-delete-${jobId.toString}")
+
+  private def listDirectoriesOrEmpty(path: Path): Fox[List[Path]] =
+    PathUtils.listDirectories(path, silent = true).toFox.shiftBox.flatMap {
+      case Full(directories) => Fox.successful(directories)
+      case _                 => Fox.successful(List.empty)
+    }
+
+  private def deleteDirectoryPath(path: Path): Fox[Unit] =
+    PathUtils.deleteDirectoryRecursively(path).toFox
+
+  private def renderDeleteFailure(failure: Failure): String =
+    failure.messageChain
 
   def assertBoundingBoxLimits(boundingBox: String, mag: Option[String]): Fox[Unit] =
     for {
