@@ -264,16 +264,30 @@ const getKeyInputIdForIndex = (index: number) => `metadata-key-input-id-${index}
 const isDataset = (datasetOrFolder: APIDataset | Folder): datasetOrFolder is APIDataset =>
   "folderId" in datasetOrFolder;
 
+function shouldHideMetadataEntry(
+  entry: APIMetadataEntry,
+  hiddenKeyPrefixes: string[],
+): boolean {
+  return hiddenKeyPrefixes.some((prefix) => entry.key.startsWith(prefix));
+}
+
 // !Important! It is necessary to remount the component when the dataset or folder changes
 // to ensure the metadata is displayed and saved correctly.
 export default function MetadataTable({
   datasetOrFolder,
+  hiddenKeyPrefixes = [],
 }: {
   datasetOrFolder: APIDataset | Folder;
+  hiddenKeyPrefixes?: string[];
 }) {
   const context = useDatasetCollectionContext();
+  const hiddenMetadata =
+    datasetOrFolder?.metadata?.filter((entry) => shouldHideMetadataEntry(entry, hiddenKeyPrefixes)) ||
+    [];
   const [metadata, metadataRef, setMetadata] = useStateWithRef<APIMetadataWithError[]>(
-    datasetOrFolder?.metadata?.map((entry) => ({ ...entry, error: null })) || [],
+    datasetOrFolder?.metadata
+      ?.filter((entry) => !shouldHideMetadataEntry(entry, hiddenKeyPrefixes))
+      .map((entry) => ({ ...entry, error: null })) || [],
   );
   const [focusedRow, focusedRowRef, setFocusedRow] = useStateWithRef<number | null>(null);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -290,7 +304,7 @@ export default function MetadataTable({
         saveMetadataDebounced.cancel();
         saveCurrentMetadata(
           datasetOrFolder,
-          metadataRef.current,
+          metadataRef.current.concat(hiddenMetadata.map((entry) => ({ ...entry, error: null }))),
           context,
           noop, // No state updates on unmounted component.
           noop, // No state updates on unmounted component.
@@ -317,7 +331,7 @@ export default function MetadataTable({
     if (hasUnsavedChanges && focusedRow === null) {
       saveMetadataDebounced(
         datasetOrFolder,
-        metadata,
+        metadata.concat(hiddenMetadata.map((entry) => ({ ...entry, error: null }))),
         context,
         guardedSetIsSaving,
         guardedSetHasUnsavedChanges,
@@ -335,8 +349,11 @@ export default function MetadataTable({
         return prev;
       }
       const maybeAlreadyExistingEntry = prev.find((prop) => prop.key === newPropName);
+      const collidesWithHiddenEntry = hiddenMetadata.some((entry) => entry.key === newPropName);
       if (maybeAlreadyExistingEntry) {
         error = `Property ${newPropName} already exists.`;
+      } else if (collidesWithHiddenEntry) {
+        error = `Property ${newPropName} is reserved internally.`;
       } else if (newPropName === "") {
         error = "Property name cannot be empty.";
       }

@@ -465,7 +465,7 @@ function _SegmentListItem({
         setActiveDeleteDatasetJobId(null);
         Toast.success(
           <span>
-            Corrected dataset is ready.{" "}
+            The corrected dataset version is ready.{" "}
             {job.resultLink != null ? (
               <a
                 href={job.resultLink}
@@ -484,7 +484,11 @@ function _SegmentListItem({
 
       if (job.state === "FAILURE") {
         setActiveDeleteDatasetJobId(null);
-        Toast.info("Deleting the segment from the dataset failed. See Processing Jobs for details.");
+        Toast.info(
+          job.returnValue != null
+            ? `Creating the corrected dataset failed: ${job.returnValue}`
+            : "Creating the corrected dataset failed. See Processing Jobs for details.",
+        );
         return;
       }
 
@@ -587,7 +591,7 @@ function _SegmentListItem({
               {
                 color: null,
               },
-              visibleSegmentationLayer.name,
+              targetSegmentationLayer.name,
               true,
             );
           },
@@ -612,11 +616,11 @@ function _SegmentListItem({
             }
 
             modal.confirm({
-              content: `Delete segment ${getSegmentName(
+              content: `Create or update the corrected dataset with segment ${getSegmentName(
                 segment,
                 true,
-              )} from the dataset? This starts a background job that creates or updates a corrected child dataset. The original dataset stays unchanged.`,
-              okText: "Start delete job",
+              )} removed? The source dataset stays unchanged, and WEBKNOSSOS will replace the current corrected version only after the job finishes successfully.`,
+              okText: "Create corrected dataset",
               okType: "danger",
               onOk: async () => {
                 const job = await startDeleteSegmentFromDatasetJob(
@@ -627,7 +631,7 @@ function _SegmentListItem({
                 setActiveDeleteDatasetJobId(job.id);
                 Toast.info(
                   <span>
-                    Delete-segment job started in the background. You can keep proofreading while it runs.
+                    Corrected-dataset job started in the background. You can keep proofreading while it runs.
                     <br />
                     See <a href="/jobs">Processing Jobs</a> for details.
                   </span>,
@@ -637,7 +641,7 @@ function _SegmentListItem({
 
             hideContextMenu();
           },
-          label: "Delete Segment From Dataset",
+          label: "Create Corrected Dataset Without Segment",
         },
         {
           key: "deleteSegmentData",

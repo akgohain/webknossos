@@ -127,7 +127,9 @@ const persistence = new Persistence<Pick<State, "searchQuery">>(
 );
 
 export function JobState({ job }: { job: APIJob }) {
-  const { tooltip, icon } = TOOLTIP_MESSAGES_AND_ICONS[job.state];
+  const { tooltip: defaultTooltip, icon } = TOOLTIP_MESSAGES_AND_ICONS[job.state];
+  const tooltip =
+    job.state === "FAILURE" && job.returnValue != null ? job.returnValue : defaultTooltip;
 
   const jobStateNormalized = capitalize(job.state.toLowerCase());
 
@@ -154,6 +156,7 @@ export function getJobTypeName(command: APIJobCommand): string {
     [APIJobCommand.INFER_INSTANCES]: "AI Instance Segmentation",
     [APIJobCommand.ALIGN_SECTIONS]: "Align Sections",
     [APIJobCommand.MATERIALIZE_VOLUME_ANNOTATION]: "Materialize Annotation",
+    [APIJobCommand.DELETE_SEGMENT_FROM_DATASET]: "Create Corrected Dataset",
     [APIJobCommand.TRAIN_NEURON_MODEL]: "Train Neuron Model",
     [APIJobCommand.TRAIN_INSTANCE_MODEL]: "Train Instance Model",
     [APIJobCommand.DEPRECATED_TRAIN_MODEL]: "Train Model (Legacy)",
@@ -330,6 +333,16 @@ function JobListView() {
         </span>
       );
     } else if (
+      job.command === APIJobCommand.DELETE_SEGMENT_FROM_DATASET &&
+      linkToDataset != null
+    ) {
+      return (
+        <span>
+          Create or update the corrected dataset for segment {job.args.segmentId} of{" "}
+          <Link to={linkToDataset}>{job.args.datasetName}</Link>
+        </span>
+      );
+    } else if (
       job.command === APIJobCommand.TRAIN_NEURON_MODEL ||
       job.command === APIJobCommand.TRAIN_INSTANCE_MODEL ||
       job.command === APIJobCommand.DEPRECATED_TRAIN_MODEL
@@ -437,6 +450,7 @@ function JobListView() {
       job.command === APIJobCommand.INFER_NUCLEI ||
       job.command === APIJobCommand.INFER_NEURONS ||
       job.command === APIJobCommand.MATERIALIZE_VOLUME_ANNOTATION ||
+      job.command === APIJobCommand.DELETE_SEGMENT_FROM_DATASET ||
       job.command === APIJobCommand.COMPUTE_MESH_FILE ||
       job.command === APIJobCommand.DEPRECATED_INFER_WITH_MODEL ||
       job.command === APIJobCommand.INFER_MITOCHONDRIA ||
@@ -445,11 +459,25 @@ function JobListView() {
       return (
         <span>
           {job.resultLink && (
-            <Link to={job.resultLink} title="View Segmentation">
+            <Link
+              to={job.resultLink}
+              title={
+                job.command === APIJobCommand.DELETE_SEGMENT_FROM_DATASET
+                  ? "Open Corrected Dataset"
+                  : "View Segmentation"
+              }
+            >
               <EyeOutlined className="icon-margin-right" />
-              View
+              {job.command === APIJobCommand.DELETE_SEGMENT_FROM_DATASET
+                ? "Open Corrected Dataset"
+                : "View"}
             </Link>
           )}
+          {job.state === "FAILURE" && job.returnValue != null ? (
+            <Tooltip title={job.returnValue}>
+              <span style={{ marginLeft: 8 }}>{job.returnValue}</span>
+            </Tooltip>
+          ) : null}
         </span>
       );
     } else if (

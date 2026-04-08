@@ -19,12 +19,14 @@ import { pluralize } from "libs/utils";
 import keyBy from "lodash-es/keyBy";
 import uniq from "lodash-es/uniq";
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import type { APIDatasetCompact, Folder } from "types/api_types";
 import {
   DatasetExtentRow,
   OwningOrganizationRow,
   VoxelSizeRow,
 } from "viewer/view/right-border-tabs/dataset_info_tab_view";
+import { getViewDatasetURL } from "viewer/model/accessors/dataset_accessor";
 import { DatasetLayerTags, DatasetTags, TeamTags } from "../advanced_dataset/dataset_table";
 import { useDatasetCollectionContext } from "../dataset/dataset_collection_context";
 import { SEARCH_RESULTS_LIMIT, useDatasetQuery, useFolderQuery } from "../dataset/queries";
@@ -92,6 +94,169 @@ function getMaybeSelectMessage(datasetCount: number) {
   return datasetCount > 0 ? "Select one to see details." : "";
 }
 
+type DeleteLineageInfo = {
+  rootDatasetId: string | null;
+  parentDatasetId: string | null;
+  currentCorrectedDatasetId: string | null;
+  latestSegmentId: string | null;
+  segmentHistory: string[];
+  requestedAtHistory: string[];
+  isCorrectedDataset: boolean;
+  hasLineage: boolean;
+};
+
+function extractMetadataValues(metadata: { key: string; value: string | number | string[] }[] | null | undefined, key: string): string[] {
+  return (metadata || []).flatMap((entry) => {
+    if (entry.key !== key) {
+      return [];
+    }
+    if (Array.isArray(entry.value)) {
+      return entry.value.map((value) => String(value));
+    }
+    return [String(entry.value)];
+  });
+}
+
+function getDeleteLineageInfo(datasetId: string, metadata: { key: string; value: string | number | string[] }[] | null | undefined): DeleteLineageInfo {
+  const rootDatasetValues = extractMetadataValues(metadata, "wk_delete_root_dataset_id");
+  const parentDatasetValues = extractMetadataValues(metadata, "wk_delete_parent_dataset_id");
+  const currentCorrectedDatasetValues = extractMetadataValues(
+    metadata,
+    "wk_delete_current_corrected_dataset_id",
+  );
+  const latestSegmentValues = extractMetadataValues(metadata, "wk_delete_latest_segment_id");
+  const legacySegmentValues = extractMetadataValues(metadata, "wk_delete_segment_id");
+  const rootDatasetId = rootDatasetValues[rootDatasetValues.length - 1] || null;
+  const parentDatasetId =
+    parentDatasetValues[parentDatasetValues.length - 1] || null;
+  const currentCorrectedDatasetId =
+    currentCorrectedDatasetValues[currentCorrectedDatasetValues.length - 1] || null;
+  const latestSegmentId =
+    latestSegmentValues[latestSegmentValues.length - 1] ||
+    legacySegmentValues[legacySegmentValues.length - 1] ||
+    null;
+  const segmentHistory = extractMetadataValues(metadata, "wk_delete_history_segment_ids");
+  const requestedAtHistory = extractMetadataValues(metadata, "wk_delete_history_requested_at");
+  const isCorrectedDataset = rootDatasetId != null && rootDatasetId !== datasetId;
+  const hasLineage =
+    rootDatasetId != null ||
+    currentCorrectedDatasetId != null ||
+    segmentHistory.length > 0 ||
+    latestSegmentId != null;
+
+  return {
+    rootDatasetId,
+    parentDatasetId,
+    currentCorrectedDatasetId,
+    latestSegmentId,
+    segmentHistory,
+    requestedAtHistory,
+    isCorrectedDataset,
+    hasLineage,
+  };
+}
+
+function DatasetReference({
+  dataset,
+  fallbackLabel,
+}: {
+  dataset: { id: string; name: string } | null | undefined;
+  fallbackLabel: string;
+}) {
+  if (dataset == null) {
+    return <span>{fallbackLabel}</span>;
+  }
+
+  return <Link to={getViewDatasetURL(dataset)}>{dataset.name}</Link>;
+}
+
+function DeleteLineageSection({
+  datasetId,
+  selectedDatasetName,
+  lineage,
+  rootDataset,
+  parentDataset,
+  currentCorrectedDataset,
+}: {
+  datasetId: string;
+  selectedDatasetName: string;
+  lineage: DeleteLineageInfo;
+  rootDataset: { id: string; name: string } | null | undefined;
+  parentDataset: { id: string; name: string } | null | undefined;
+  currentCorrectedDataset: { id: string; name: string } | null | undefined;
+}) {
+  if (!lineage.hasLineage) {
+    return null;
+  }
+
+  const latestRequestedAt =
+    lineage.requestedAtHistory[lineage.requestedAtHistory.length - 1] || null;
+  const latestRequestedAtLabel =
+    latestRequestedAt != null ? new Date(latestRequestedAt).toLocaleString() : null;
+
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <div className="sidebar-label">Correction Lineage</div>
+      <Space direction="vertical" size={6} style={{ width: "100%" }}>
+        <Tag color={lineage.isCorrectedDataset ? "processing" : "default"} variant="outlined">
+          {lineage.isCorrectedDataset ? "Corrected Dataset" : "Source Dataset"}
+        </Tag>
+        <div>
+          <Typography.Text type="secondary">Source dataset: </Typography.Text>
+          {lineage.isCorrectedDataset ? (
+            <DatasetReference dataset={rootDataset} fallbackLabel={lineage.rootDatasetId || "Unknown"} />
+          ) : (
+            <span>{selectedDatasetName}</span>
+          )}
+        </div>
+        {lineage.parentDatasetId != null && lineage.parentDatasetId !== lineage.rootDatasetId ? (
+          <div>
+            <Typography.Text type="secondary">Previous corrected version: </Typography.Text>
+            <DatasetReference dataset={parentDataset} fallbackLabel={lineage.parentDatasetId} />
+          </div>
+        ) : null}
+        {lineage.currentCorrectedDatasetId != null ? (
+          <div>
+            <Typography.Text type="secondary">Current corrected version: </Typography.Text>
+            {lineage.currentCorrectedDatasetId === datasetId ? (
+              <span>This dataset</span>
+            ) : (
+              <DatasetReference
+                dataset={currentCorrectedDataset}
+                fallbackLabel={lineage.currentCorrectedDatasetId}
+              />
+            )}
+          </div>
+        ) : null}
+        {lineage.latestSegmentId != null ? (
+          <div>
+            <Typography.Text type="secondary">Latest removed segment: </Typography.Text>
+            <Tag variant="outlined">{lineage.latestSegmentId}</Tag>
+          </div>
+        ) : null}
+        {lineage.segmentHistory.length > 0 ? (
+          <div>
+            <Typography.Text type="secondary">Removal history: </Typography.Text>
+            <Space size={[4, 4]} wrap>
+              {lineage.segmentHistory.map((segmentId) => (
+                <Tag key={segmentId} variant="outlined">
+                  {segmentId}
+                </Tag>
+              ))}
+            </Space>
+          </div>
+        ) : null}
+        {latestRequestedAtLabel != null ? (
+          <div>
+            <Typography.Text type="secondary">Last updated: </Typography.Text>
+            <span>{latestRequestedAtLabel}</span>
+          </div>
+        ) : null}
+      </Space>
+    </div>
+  );
+}
+
 function DatasetDetails({ selectedDataset }: { selectedDataset: APIDatasetCompact }) {
   const context = useDatasetCollectionContext();
   const { data: fullDataset, isFetching } = useDatasetQuery(selectedDataset.id);
@@ -102,6 +267,24 @@ function DatasetDetails({ selectedDataset }: { selectedDataset: APIDatasetCompac
     refetchOnWindowFocus: false,
   });
   const owningOrganizationName = owningOrganization?.name;
+  const lineageInfo =
+    fullDataset != null ? getDeleteLineageInfo(fullDataset.id, fullDataset.metadata) : null;
+  const rootDatasetId =
+    lineageInfo?.isCorrectedDataset === true ? lineageInfo.rootDatasetId : null;
+  const parentDatasetId =
+    lineageInfo?.parentDatasetId != null &&
+    lineageInfo.parentDatasetId !== selectedDataset.id &&
+    lineageInfo.parentDatasetId !== lineageInfo.rootDatasetId
+      ? lineageInfo.parentDatasetId
+      : null;
+  const currentCorrectedDatasetId =
+    lineageInfo?.currentCorrectedDatasetId != null &&
+    lineageInfo.currentCorrectedDatasetId !== selectedDataset.id
+      ? lineageInfo.currentCorrectedDatasetId
+      : null;
+  const { data: rootDataset } = useDatasetQuery(rootDatasetId);
+  const { data: parentDataset } = useDatasetQuery(parentDatasetId);
+  const { data: currentCorrectedDataset } = useDatasetQuery(currentCorrectedDatasetId);
 
   const renderOrganization = () => {
     if (activeUser?.organization === selectedDataset.owningOrganization) return;
@@ -153,6 +336,17 @@ function DatasetDetails({ selectedDataset }: { selectedDataset: APIDatasetCompac
           <Markdown>{fullDataset?.description}</Markdown>
         </div>
 
+        {fullDataset != null && lineageInfo != null ? (
+          <DeleteLineageSection
+            datasetId={fullDataset.id}
+            selectedDatasetName={selectedDataset.name}
+            lineage={lineageInfo}
+            rootDataset={rootDataset}
+            parentDataset={parentDataset}
+            currentCorrectedDataset={currentCorrectedDataset}
+          />
+        ) : null}
+
         <div style={{ marginBottom: 4 }}>
           <div className="sidebar-label">Access Permissions</div>
 
@@ -193,7 +387,11 @@ function DatasetDetails({ selectedDataset }: { selectedDataset: APIDatasetCompac
 
         {fullDataset && (
           /* The key is crucial to enforce rerendering when the dataset changes. This is necessary for the MetadataTable to work correctly. */
-          <MetadataTable datasetOrFolder={fullDataset} key={`${fullDataset.id}#dataset`} />
+          <MetadataTable
+            datasetOrFolder={fullDataset}
+            hiddenKeyPrefixes={["wk_delete_"]}
+            key={`${fullDataset.id}#dataset`}
+          />
         )}
       </Spin>
       {fullDataset?.usedStorageBytes && fullDataset.usedStorageBytes > 10000 ? (

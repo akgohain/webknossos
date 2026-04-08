@@ -1465,7 +1465,7 @@ function getNoNodeContextMenuOptions(props: NoNodeContextMenuProps): ItemType[] 
             ? {
                 key: "delete-segment-from-dataset",
                 onClick: () => deleteSegmentFromDataset(segmentIdAtPosition),
-                label: "Delete Segment From Dataset",
+                label: "Create Corrected Dataset Without Segment",
               }
             : null,
           loadPrecomputedMeshItem,
@@ -1701,8 +1701,8 @@ function ContextMenuInner() {
       }
 
       Modal.confirm({
-        content: `Delete segment ${segmentId} from the dataset? This starts a background job that creates or updates a corrected child dataset. The original dataset stays unchanged.`,
-        okText: "Start delete job",
+        content: `Create or update the corrected dataset with segment ${segmentId} removed? The source dataset stays unchanged, and WEBKNOSSOS will replace the current corrected version only after the job finishes successfully.`,
+        okText: "Create corrected dataset",
         okType: "danger",
         onOk: async () => {
           const job = await startDeleteSegmentFromDatasetJob(
@@ -1713,7 +1713,7 @@ function ContextMenuInner() {
           setActiveDeleteDatasetJobId(job.id);
           Toast.info(
             <span>
-              Delete-segment job started in the background. You can keep proofreading while it runs.
+              Corrected-dataset job started in the background. You can keep proofreading while it runs.
               <br />
               See <a href="/jobs">Processing Jobs</a> for details.
             </span>,
@@ -1758,7 +1758,7 @@ function ContextMenuInner() {
         setActiveDeleteDatasetJobId(null);
         Toast.success(
           <span>
-            Corrected dataset is ready.{" "}
+            The corrected dataset version is ready.{" "}
             {job.resultLink != null ? (
               <a
                 href={job.resultLink}
@@ -1777,7 +1777,11 @@ function ContextMenuInner() {
 
       if (job.state === "FAILURE") {
         setActiveDeleteDatasetJobId(null);
-        Toast.info("Deleting the segment from the dataset failed. See Processing Jobs for details.");
+        Toast.info(
+          job.returnValue != null
+            ? `Creating the corrected dataset failed: ${job.returnValue}`
+            : "Creating the corrected dataset failed. See Processing Jobs for details.",
+        );
         return;
       }
 

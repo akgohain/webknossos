@@ -50,14 +50,18 @@ export function useFolderQuery(folderId: string | null) {
   });
 }
 
-export function useDatasetQuery(datasetId: string) {
+export function useDatasetQuery(datasetId: string | null) {
   const queryKey = ["datasetById", datasetId];
   return useQuery({
     queryKey,
     queryFn: () => {
+      if (datasetId == null) {
+        throw new Error("No dataset id provided");
+      }
       return getDataset(datasetId);
     },
     refetchOnWindowFocus: false,
+    enabled: datasetId != null,
   });
 }
 
